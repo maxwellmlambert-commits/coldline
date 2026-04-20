@@ -1,0 +1,498 @@
+"""
+Kalshi Scanner MVP
+
+Purpose:
+- Pull Kalshi-style event markets from a public API endpoint
+- Group ladder/range contracts by market/event
+- Compute implied bucket probabilities from cumulative "Above X" contracts
+- Flag potential opportunities like overpriced upside tails
+
+This version is intentionally simple and safe:
+- public market-data first
+- no auth required
+- includes a few lightweight self-tests
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Iterable
+import re
+
+import pandas as pd
+import requests
+
+
+# -----------------------------
+# Config
+# -----------------------------
+BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
+MARKETS_ENDPOINT = "/markets"
+TIMEOUT_SECONDS = 15
+
+SLOW_DATA_KEYWORDS = [
+    "cpi",
+    "core cpi",
+    "shelter cpi",
+    "unemployment",
+    "gdp",
+    "pce",
+    "inflation",
+]
+
+VOLATILE_KEYWORDS = [
+    "gas",
+    "oil",
+    "bitcoin",
+    "crypto",
+    "sports",
+]
+
+MIN_CONTRACTS_PER_LADDER = 3
+MIN_EDGE_TO_FLAG = 0.08  # 8%
+
+
+# -----------------------------
+# Models
+# -----------------------------
+@dataclass
+class Contract:
+    ticker: str
+    title: str
+    subtitle: str | None
+    yes_price: float
+    no_price: float | None
+    threshold_value: float | None
+    operator: str | None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LadderMarket:
+    market_key: str
+    title: str
+    contracts: list[Contract]
+    is_slow_data: bool
+    is_volatile: bool
+
+    def sorted_contracts(self) -> list[Contract]:
+        return sorted(
+            [c for c in self.contracts if c.threshold_value is not None],
+            key=lambda c: c.threshold_value,
+        )
+
+
+@dataclass
+class ScanResult:
+    title: str
+    contracts_count: int
+    is_slow_data: bool
+    is_volatile: bool
+    tail_market: float
+    tail_coldline: float | None
+    edge_gap: float | None
+    max_bucket: float
+    lumpiness: float
+    prescription: str
+    distribution: pd.DataFrame
+
+
+# -----------------------------
+# API helpers
+# -----------------------------
+def fetch_markets(limit: int = 200) -> list[dict[str, Any]]:
+    """
+    Fetch open markets from Kalshi's public market-data API.
+    Uses cursor pagination because the API returns paginated responses.
+    """
+    url = f"{BASE_URL}{MARKETS_ENDPOINT}"
+    all_markets: list[dict[str, Any]] = []
+    cursor: str | None = None
+
+    while len(all_markets) < limit:
+        page_size = min(1000, limit - len(all_markets))
+        params: dict[str, Any] = {"limit": page_size, "status": "open"}
+        if cursor:
+            params["cursor"] = cursor
+
+        response = requests.get(url, params=params, timeout=TIMEOUT_SECONDS)
+        response.raise_for_status()
+        data = response.json()
+
+        if not isinstance(data, dict) or "markets" not in data:
+            raise ValueError(f"Unexpected API response shape: {data}")
+
+        page_markets = data.get("markets", [])
+        if not page_markets:
+            break
+
+        all_markets.extend(page_markets)
+        cursor = data.get("cursor")
+        if not cursor:
+            break
+
+    return all_markets[:limit]
+
+
+# -----------------------------
+# Parsing helpers
+# -----------------------------
+def normalize_price(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+
+    # Some APIs use cents (e.g. 61), some use dollars/probability (0.61)
+    if numeric > 1.0:
+        numeric = numeric / 100.0
+    return max(0.0, min(1.0, numeric))
+
+
+def parse_threshold(text: str) -> tuple[str | None, float | None]:
+    """
+    Parse patterns like:
+    - Above 3.7%
+    - Over 426.0
+    - >2.5
+    Returns operator, threshold_value
+    """
+    if not text:
+        return None, None
+
+    patterns = [
+        r"(?i)\b(above|over)\s*(-?\d+(?:\.\d+)?)",
+        r"(?i)\b(under|below)\s*(-?\d+(?:\.\d+)?)",
+        r"([<>]=?)\s*(-?\d+(?:\.\d+)?)",
+    ]
+
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            operator = match.group(1).lower()
+            value = float(match.group(2))
+            return operator, value
+    return None, None
+
+
+def parse_contract(raw: dict[str, Any]) -> Contract | None:
+    ticker = str(raw.get("ticker") or raw.get("event_ticker") or "")
+    title = str(raw.get("title") or raw.get("market_title") or raw.get("name") or "")
+    subtitle = raw.get("subtitle") or raw.get("yes_sub_title")
+
+    # Prefer ask, then bid, then other fallback values.
+    yes_price = normalize_price(
+        raw.get("yes_ask")
+        or raw.get("yes_bid")
+        or raw.get("yes_ask_dollars")
+        or raw.get("yes_bid_dollars")
+        or raw.get("last_price")
+        or raw.get("price")
+    )
+    no_price = normalize_price(
+        raw.get("no_ask")
+        or raw.get("no_bid")
+        or raw.get("no_ask_dollars")
+        or raw.get("no_bid_dollars")
+    )
+
+    if yes_price is None:
+        return None
+
+    parse_source = " ".join(filter(None, [title, str(subtitle) if subtitle else None]))
+    operator, threshold = parse_threshold(parse_source)
+
+    return Contract(
+        ticker=ticker,
+        title=title,
+        subtitle=subtitle,
+        yes_price=yes_price,
+        no_price=no_price,
+        threshold_value=threshold,
+        operator=operator,
+        raw=raw,
+    )
+
+
+# -----------------------------
+# Grouping helpers
+# -----------------------------
+def slugify_market_key(text: str) -> str:
+    text = text.lower().strip()
+    text = re.sub(r"\b(above|over|under|below)\b.*$", "", text).strip()
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def keyword_hit(text: str, keywords: Iterable[str]) -> bool:
+    lowered = text.lower()
+    return any(keyword in lowered for keyword in keywords)
+
+
+def build_ladders(raw_markets: list[dict[str, Any]]) -> list[LadderMarket]:
+    grouped: dict[str, list[Contract]] = {}
+    titles: dict[str, str] = {}
+
+    for raw in raw_markets:
+        contract = parse_contract(raw)
+        if not contract or contract.threshold_value is None:
+            continue
+
+        market_title = contract.title
+        key = slugify_market_key(market_title)
+        grouped.setdefault(key, []).append(contract)
+        titles[key] = market_title
+
+    ladders: list[LadderMarket] = []
+    for key, contracts in grouped.items():
+        if len(contracts) < MIN_CONTRACTS_PER_LADDER:
+            continue
+
+        title = titles[key]
+        ladders.append(
+            LadderMarket(
+                market_key=key,
+                title=title,
+                contracts=contracts,
+                is_slow_data=keyword_hit(title, SLOW_DATA_KEYWORDS),
+                is_volatile=keyword_hit(title, VOLATILE_KEYWORDS),
+            )
+        )
+
+    return ladders
+
+
+# -----------------------------
+# Signal logic
+# -----------------------------
+def compute_bucket_distribution(ladder: LadderMarket) -> pd.DataFrame:
+    contracts = ladder.sorted_contracts()
+    if not contracts:
+        return pd.DataFrame(columns=["bucket", "probability"])
+
+    rows: list[dict[str, Any]] = []
+    prev_price: float | None = None
+    prev_threshold: float | None = None
+
+    # Assumes cumulative "Above X" markets.
+    # First bucket is < lowest threshold = 1 - first cumulative prob.
+    for contract in contracts:
+        current_price = contract.yes_price
+        if prev_threshold is None:
+            rows.append(
+                {
+                    "bucket": f"<{contract.threshold_value}",
+                    "probability": round(1.0 - current_price, 4),
+                }
+            )
+        else:
+            rows.append(
+                {
+                    "bucket": f"{prev_threshold}-{contract.threshold_value}",
+                    "probability": round((prev_price or 0.0) - current_price, 4),
+                }
+            )
+
+        prev_price = current_price
+        prev_threshold = contract.threshold_value
+
+    rows.append(
+        {
+            "bucket": f">{contracts[-1].threshold_value}",
+            "probability": round(contracts[-1].yes_price, 4),
+        }
+    )
+
+    df = pd.DataFrame(rows)
+    df["probability"] = df["probability"].clip(lower=0.0)
+    return df
+
+
+def tail_probability(df: pd.DataFrame) -> float:
+    if df.empty:
+        return 0.0
+    return float(df.iloc[-1]["probability"])
+
+
+def max_bucket_probability(df: pd.DataFrame) -> float:
+    if df.empty:
+        return 0.0
+    return float(df["probability"].max())
+
+
+def distribution_lumpiness_score(df: pd.DataFrame) -> float:
+    probs = df["probability"].tolist()
+    if len(probs) < 4:
+        return 0.0
+
+    diffs = [abs(probs[i] - probs[i - 1]) for i in range(1, len(probs))]
+    return round(sum(diffs), 4)
+
+
+def rough_coldline_tail(ladder: LadderMarket, df: pd.DataFrame) -> float | None:
+    """
+    A deliberately simple first-pass Coldline estimate.
+    On slow-moving data, compress the tail somewhat.
+    On volatile data, keep more tail.
+    """
+    if df.empty:
+        return None
+
+    tail = tail_probability(df)
+
+    if ladder.is_slow_data and not ladder.is_volatile:
+        return max(0.0, tail * 0.65)
+    if ladder.is_volatile:
+        return max(0.0, tail * 0.9)
+    return tail
+
+
+def analyze_ladder(ladder: LadderMarket) -> ScanResult:
+    df = compute_bucket_distribution(ladder)
+    market_tail = tail_probability(df)
+    coldline_tail = rough_coldline_tail(ladder, df)
+    edge_gap = None if coldline_tail is None else coldline_tail - market_tail
+
+    if edge_gap is None:
+        prescription = "WATCH"
+    elif edge_gap <= -MIN_EDGE_TO_FLAG:
+        prescription = "BUY NO TAIL"
+    elif edge_gap >= MIN_EDGE_TO_FLAG:
+        prescription = "BUY YES TAIL"
+    else:
+        prescription = "SKIP"
+
+    return ScanResult(
+        title=ladder.title,
+        contracts_count=len(ladder.contracts),
+        is_slow_data=ladder.is_slow_data,
+        is_volatile=ladder.is_volatile,
+        tail_market=market_tail,
+        tail_coldline=coldline_tail,
+        edge_gap=edge_gap,
+        max_bucket=max_bucket_probability(df),
+        lumpiness=distribution_lumpiness_score(df),
+        prescription=prescription,
+        distribution=df,
+    )
+
+
+# -----------------------------
+# Main scan
+# -----------------------------
+def scan(limit: int = 300) -> pd.DataFrame:
+    raw_markets = fetch_markets(limit=limit)
+    ladders = build_ladders(raw_markets)
+    results = [analyze_ladder(ladder) for ladder in ladders]
+
+    rows: list[dict[str, Any]] = []
+    for result in results:
+        rows.append(
+            {
+                "title": result.title,
+                "contracts": result.contracts_count,
+                "slow_data": result.is_slow_data,
+                "volatile": result.is_volatile,
+                "tail_market": result.tail_market,
+                "tail_coldline": result.tail_coldline,
+                "edge_gap": result.edge_gap,
+                "max_bucket": result.max_bucket,
+                "lumpiness": result.lumpiness,
+                "prescription": result.prescription,
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+
+    df["priority_score"] = (
+        df["slow_data"].astype(int) * 3
+        + (~df["volatile"].astype(bool)).astype(int) * 1
+        + df["edge_gap"].fillna(0).abs() * 10
+        + df["lumpiness"].fillna(0)
+    )
+
+    return df.sort_values(by=["priority_score", "edge_gap"], ascending=[False, True])
+
+
+def print_top_candidates(scan_df: pd.DataFrame, top_n: int = 10) -> None:
+    if scan_df.empty:
+        print("No ladder markets found.")
+        return
+
+    columns = [
+        "title",
+        "slow_data",
+        "volatile",
+        "tail_market",
+        "tail_coldline",
+        "edge_gap",
+        "lumpiness",
+        "prescription",
+    ]
+    print(scan_df[columns].head(top_n).to_string(index=False))
+
+
+def inspect_schema(limit: int = 3) -> None:
+    markets = fetch_markets(limit=limit)
+    for i, market in enumerate(markets, start=1):
+        print(f"\n--- MARKET {i} ---")
+        for key, value in market.items():
+            print(f"{key}: {value}")
+
+
+# -----------------------------
+# Lightweight self-tests
+# -----------------------------
+def _build_test_ladder() -> LadderMarket:
+    return LadderMarket(
+        market_key="test cpi in april",
+        title="CPI in April",
+        contracts=[
+            Contract("T1", "CPI in April Above 3.5%", None, 0.81, 0.24, 3.5, "above"),
+            Contract("T2", "CPI in April Above 3.6%", None, 0.54, 0.54, 3.6, "above"),
+            Contract("T3", "CPI in April Above 3.7%", None, 0.30, 0.76, 3.7, "above"),
+        ],
+        is_slow_data=True,
+        is_volatile=False,
+    )
+
+
+def run_self_tests() -> None:
+    assert normalize_price(61) == 0.61
+    assert normalize_price(0.61) == 0.61
+    assert normalize_price(None) is None
+    assert normalize_price("bad") is None
+
+    assert parse_threshold("Above 3.7%") == ("above", 3.7)
+    assert parse_threshold("Over 426.0") == ("over", 426.0)
+    assert parse_threshold(">2.5") == (">", 2.5)
+    assert parse_threshold("") == (None, None)
+
+    ladder = _build_test_ladder()
+    df = compute_bucket_distribution(ladder)
+    probs = df["probability"].round(4).tolist()
+    assert probs == [0.19, 0.27, 0.24, 0.30], probs
+    assert round(tail_probability(df), 4) == 0.30
+    assert round(max_bucket_probability(df), 4) == 0.30
+    assert round(rough_coldline_tail(ladder, df) or 0.0, 4) == 0.195
+
+    result = analyze_ladder(ladder)
+    assert result.prescription == "BUY NO TAIL", result.prescription
+    assert result.edge_gap is not None and result.edge_gap < 0
+
+    print("Self-tests passed.")
+
+
+if __name__ == "__main__":
+    run_self_tests()
+
+    # Run this once first to inspect real fields coming back from the public API.
+    inspect_schema(limit=2)
+
+    print("\n=== TOP CANDIDATES ===")
+    df = scan(limit=500)
+    print_top_candidates(df, top_n=15)
